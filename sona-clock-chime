@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Build and install custom chimes and alarms for Sona Talking Clock."""
+
+import argparse
+import contextlib
+from datetime import datetime
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+DEFAULT_SOUND_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "sona-clock", "sounds",
+)
+DEFAULT_CONFIG = os.path.expanduser("~/.config/sona/clock.json")
+CHIME_FREQUENCIES = ("off", "hour", "half", "quarter")
+
+
+class ProgressTracker:
+    """Emit plain-text progress bars and flush 10% JSON checkpoints to disk."""
+
+    def __init__(self, job_name=None):
+        self.job_name = job_name
+        state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        self.path = (
+            os.path.join(state_home, "sona", "progress", f"{job_name}.json")
+            if job_name else None
+        )
+
+    def update(self, percent, step):
+        """Write a flushed JSON checkpoint and print a speakable progress bar."""
+        filled = max(0, min(10, percent // 10))
+        bar = "#" * filled + "-" * (10 - filled)
+        print(f"[{bar}] {percent}% - {step}", flush=True)
+        if not self.path:
+            return
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        payload = {
+            "job": self.job_name,
+            "percent": percent,
+            "step": step,
+            "timestamp": datetime.now().isoformat(),
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".prog-", suffix=".json",
+                                   dir=os.path.dirname(self.path))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+
+def sanitize_id(raw_id):
+    """Sanitize a sound identifier to lowercase [a-z0-9_]."""
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", raw_id.strip().lower())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not cleaned:
+        raise ValueError("Sound --id must contain at least one letter or digit.")
+    return cleaned
+
+
+def default_display_name(sound_id):
+    """Format a sound id into a human-friendly display name."""
+    return sound_id.replace("_", " ").strip().title()
+
+
+def find_ffmpeg():
+    """Locate ffmpeg executable on PATH or in the Nix store."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    for pattern in (
+        "/nix/store/*ffmpeg-headless*/bin/ffmpeg",
+        "/nix/store/*ffmpeg*/bin/ffmpeg",
+    ):
+        for candidate in sorted(glob.glob(pattern)):
+            if os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def atomic_write_bytes(dest, src):
+    """Atomically install src file onto dest within the destination directory."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".install-", suffix=os.path.splitext(dest)[1],
+                               dir=os.path.dirname(dest))
+    os.close(fd)
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def atomic_write_json(dest, data):
+    """Atomically write JSON data to dest."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".json-", suffix=".tmp",
+                               dir=os.path.dirname(dest))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+@contextlib.contextmanager
+def config_lock(config_path):
+    """Match sona-clock's directory flock when updating clock.json."""
+    lock = None
+    cfg_dir = os.path.dirname(os.path.abspath(config_path))
+    try:
+        os.makedirs(cfg_dir, exist_ok=True)
+        lock = os.open(cfg_dir, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if lock is not None:
+            os.close(lock)
+
+
+def download_audio(url, work_dir):
+    """Download best audio track from url using yt-dlp."""
+    yt_dlp = shutil.which("yt-dlp")
+    if not yt_dlp:
+        raise RuntimeError("yt-dlp is not available on PATH.")
+    out_tmpl = os.path.join(work_dir, "source.%(ext)s")
+    subprocess.run(
+        [yt_dlp, "-f", "bestaudio", "--no-playlist", "-o", out_tmpl, url],
+        check=True,
+    )
+    matches = sorted(
+        p for p in glob.glob(os.path.join(work_dir, "source.*"))
+        if not p.endswith((".part", ".ytdl"))
+    )
+    if not matches:
+        raise RuntimeError("yt-dlp completed without producing an audio file.")
+    return matches[0]
+
+
+def decode_to_wav(src_path, full_wav, ffmpeg_bin):
+    """Decode any audio file into uncompressed 44.1 kHz stereo 16-bit PCM WAV."""
+    if ffmpeg_bin:
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", src_path, "-vn",
+             "-ar", "44100", "-ac", "2", "-sample_fmt", "s16", full_wav],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        return
+    subprocess.run(
+        ["sox", src_path, "-r", "44100", "-c", "2", "-b", "16",
+         "-e", "signed-integer", full_wav],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def master_clip_wav(full_wav, out_wav, start, duration, norm_db, fade_out):
+    """Trim, fade, and loudness-normalize an audio clip to 16-bit 44.1 kHz WAV."""
+    fade_in = min(0.05, duration * 0.25)
+    fade_end = min(fade_out, duration * 0.25)
+    subprocess.run(
+        ["sox", full_wav, "-r", "44100", "-c", "2", "-b", "16",
+         "-e", "signed-integer", out_wav,
+         "trim", f"{start:.3f}", f"{duration:.3f}",
+         "fade", "t", f"{fade_in:.3f}", "0", f"{fade_end:.3f}",
+         "norm", f"{norm_db:.2f}"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def encode_ogg(src_wav, out_ogg, ffmpeg_bin):
+    """Encode a mastered WAV clip to Ogg Vorbis."""
+    if ffmpeg_bin:
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-i", src_wav, "-c:a", "libvorbis", "-q:a", "5", out_ogg],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        return
+    subprocess.run(
+        ["sox", src_wav, "-C", "5", out_ogg],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def update_clock_config(config_path, sound_id, activate, chime_frequency):
+    """Atomically update clock.json while preserving existing clock settings."""
+    with config_lock(config_path):
+        try:
+            with open(config_path) as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        if activate:
+            data["chime_sound"] = sound_id
+        if chime_frequency:
+            data["chime"] = chime_frequency
+        atomic_write_json(config_path, data)
+
+
+def parse_args(argv=None):
+    """Parse CLI arguments for sona-clock-chime."""
+    parser = argparse.ArgumentParser(
+        description="Create and install custom chimes and alarms for Sona Talking Clock."
+    )
+    parser.add_argument("--id", required=True, help="Sound identifier (e.g. pink_fluffy_unicorns)")
+    parser.add_argument("--name", help="Display name shown in Talking Clock")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--url", help="Media/YouTube URL to download with yt-dlp")
+    source.add_argument("--input", help="Local audio file path")
+    parser.add_argument("--chime-start", type=float, default=0.0,
+                        help="Chime start offset in seconds (default: 0)")
+    parser.add_argument("--chime-duration", type=float, default=8.4,
+                        help="Chime duration in seconds (default: 8.4)")
+    parser.add_argument("--alarm-start", type=float, default=None,
+                        help="Optional alarm start offset in seconds (defaults to --chime-start)")
+    parser.add_argument("--alarm-duration", type=float, default=None,
+                        help="Optional alarm duration in seconds; builds alarm_<id>.ogg if given")
+    parser.add_argument("--norm-db", type=float, default=-4.0,
+                        help="Peak normalization level in dBFS (default: -4.0)")
+    parser.add_argument("--spacing", type=float, default=0.0,
+                        help="Strike spacing in seconds; 0 plays once per chime (default: 0)")
+    parser.add_argument("--activate", action="store_true",
+                        help="Set chime_sound to this custom chime in clock.json")
+    parser.add_argument("--chime-frequency", choices=CHIME_FREQUENCIES, default=None,
+                        help="Optionally set hourly/half/quarter chime schedule in clock.json")
+    parser.add_argument("--sound-dir", default=DEFAULT_SOUND_DIR,
+                        help="Target custom sounds directory")
+    parser.add_argument("--config", default=DEFAULT_CONFIG,
+                        help="Path to Talking Clock clock.json")
+    parser.add_argument("--progress-job", default=None,
+                        help="Optional progress job name for 10%% JSON checkpoints")
+    return parser.parse_args(argv)
+
+
+def build_and_install(args):
+    """Run the full download/decode/master/install pipeline."""
+    tracker = ProgressTracker(args.progress_job)
+    sound_id = sanitize_id(args.id)
+    display_name = args.name.strip() if args.name else default_display_name(sound_id)
+
+    if args.chime_start < 0 or args.chime_duration <= 0:
+        raise ValueError("--chime-start must be >= 0 and --chime-duration must be > 0.")
+    if args.alarm_duration is not None:
+        alarm_start = args.chime_start if args.alarm_start is None else args.alarm_start
+        if alarm_start < 0 or args.alarm_duration <= 0:
+            raise ValueError("--alarm-start must be >= 0 and --alarm-duration must be > 0.")
+    else:
+        alarm_start = None
+    if args.spacing < 0:
+        raise ValueError("--spacing must be >= 0.")
+    if args.input and not os.path.isfile(args.input):
+        raise FileNotFoundError(f"Input audio file not found: {args.input}")
+    if not shutil.which("sox"):
+        raise RuntimeError("sox is required on PATH.")
+
+    ffmpeg_bin = find_ffmpeg()
+    os.makedirs(args.sound_dir, exist_ok=True)
+    tracker.update(10, "Validated arguments and prepared workspace")
+
+    work_dir = tempfile.mkdtemp(prefix="sona-clock-chime-")
+    try:
+        if args.url:
+            src_path = download_audio(args.url, work_dir)
+            tracker.update(20, "Downloaded source audio")
+        else:
+            src_path = os.path.abspath(args.input)
+            tracker.update(20, "Verified local source audio")
+
+        full_wav = os.path.join(work_dir, "full.wav")
+        decode_to_wav(src_path, full_wav, ffmpeg_bin)
+        tracker.update(30, "Decoded audio to 44.1 kHz stereo WAV")
+
+        subprocess.run(["sox", full_wav, "-n", "stat"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        tracker.update(40, "Measured source audio levels")
+
+        chime_tmp = os.path.join(work_dir, f"chime_{sound_id}.wav")
+        master_clip_wav(full_wav, chime_tmp, args.chime_start, args.chime_duration,
+                        args.norm_db, fade_out=0.40)
+        tracker.update(50, "Trimmed and normalized chime audio")
+
+        chime_dest = os.path.join(args.sound_dir, f"chime_{sound_id}.wav")
+        atomic_write_bytes(chime_dest, chime_tmp)
+        tracker.update(60, f"Installed {os.path.basename(chime_dest)}")
+
+        alarm_dest = None
+        if args.alarm_duration is not None:
+            alarm_wav_tmp = os.path.join(work_dir, f"alarm_{sound_id}.wav")
+            alarm_ogg_tmp = os.path.join(work_dir, f"alarm_{sound_id}.ogg")
+            master_clip_wav(full_wav, alarm_wav_tmp, alarm_start, args.alarm_duration,
+                            args.norm_db, fade_out=0.50)
+            tracker.update(70, "Trimmed and normalized alarm audio")
+            encode_ogg(alarm_wav_tmp, alarm_ogg_tmp, ffmpeg_bin)
+            alarm_dest = os.path.join(args.sound_dir, f"alarm_{sound_id}.ogg")
+            atomic_write_bytes(alarm_dest, alarm_ogg_tmp)
+        else:
+            tracker.update(70, "Skipped alarm audio (not requested)")
+
+        meta_dest = os.path.join(args.sound_dir, f"{sound_id}.json")
+        meta = {
+            "name": display_name,
+            "chime_name": display_name,
+            "alarm_name": display_name,
+            "spacing": args.spacing,
+        }
+        atomic_write_json(meta_dest, meta)
+        tracker.update(80, "Installed alarm audio and metadata")
+
+        if args.activate or args.chime_frequency:
+            update_clock_config(args.config, sound_id, args.activate, args.chime_frequency)
+            tracker.update(90, "Updated Talking Clock configuration")
+        else:
+            tracker.update(90, "Configuration left unchanged")
+
+        tracker.update(100, f"Installed custom chime {display_name} ({sound_id})")
+        return {
+            "id": sound_id,
+            "name": display_name,
+            "chime_path": chime_dest,
+            "alarm_path": alarm_dest,
+            "meta_path": meta_dest,
+        }
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        build_and_install(args)
+    except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

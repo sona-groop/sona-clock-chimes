@@ -1,0 +1,13 @@
+*.wav
+*.ogg
+*.oga
+*.mp3
+*.m4a
+*.webm
+*.opus
+*.flac
+__pycache__/
+*.pyc
+result
+result-*
+.tmp/
