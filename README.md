@@ -43,3 +43,12 @@ Test the configured hourly chime immediately:
 ```bash
 sona-clock test
 ```
+
+## Pushing to Android
+
+Install Talking Clock for Android (`TalkingClock.apk`) and push your custom chimes, alarms, and hourly settings to a connected phone over ADB:
+
+```bash
+sona-clock-android-push
+```
+

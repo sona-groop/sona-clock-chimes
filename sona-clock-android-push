@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Push Talking Clock APK and custom chimes/alarms to a connected Android device."""
+
+import argparse
+from datetime import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+DEFAULT_APK = "/home/josh/talking-clock-android/build/TalkingClock.apk"
+DEFAULT_SOUNDS_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "sona-clock", "sounds",
+)
+DEFAULT_CONFIG = os.path.expanduser("~/.config/sona/clock.json")
+ANDROID_SOUNDS_DIR = "/sdcard/Android/data/io.github.jhdrummer3.talkingclock/files/sounds"
+ANDROID_MAIN_ACTIVITY = "io.github.jhdrummer3.talkingclock/.MainActivity"
+AUDIO_PREFIXES = ("chime_", "alarm_")
+AUDIO_EXTS = (".wav", ".ogg", ".oga", ".mp3", ".m4a")
+
+
+class ProgressTracker:
+    """Emit plain-text progress bars and flush 10% JSON checkpoints to disk."""
+
+    def __init__(self, job_name=None):
+        self.job_name = job_name
+        state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        self.path = (
+            os.path.join(state_home, "sona", "progress", f"{job_name}.json")
+            if job_name else None
+        )
+
+    def update(self, percent, step):
+        """Write a flushed JSON checkpoint and print a speakable progress bar."""
+        filled = max(0, min(10, percent // 10))
+        bar = "#" * filled + "-" * (10 - filled)
+        print(f"[{bar}] {percent}% - {step}", flush=True)
+        if not self.path:
+            return
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        payload = {
+            "job": self.job_name,
+            "percent": percent,
+            "step": step,
+            "timestamp": datetime.now().isoformat(),
+        }
+        fd, tmp = tempfile.mkstemp(prefix=".prog-", suffix=".json",
+                                   dir=os.path.dirname(self.path))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+
+def parse_adb_devices(output):
+    """Parse `adb devices` stdout into a list of (serial, state) tuples."""
+    devices = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def pick_device(devices, requested_serial=None):
+    """Select an authorized Android device serial, or raise RuntimeError."""
+    if requested_serial:
+        for serial, state in devices:
+            if serial == requested_serial:
+                if state == "device":
+                    return serial
+                raise RuntimeError(
+                    f"Android device {serial} is {state}. Unlock your phone and allow USB debugging."
+                )
+        raise RuntimeError(
+            f"Android device {requested_serial} is not connected. Plug it in with USB debugging on and run sona-clock-android-push."
+        )
+
+    for serial, state in devices:
+        if state == "device":
+            return serial
+    for serial, state in devices:
+        if state == "unauthorized":
+            raise RuntimeError(
+                f"Android device {serial} is unauthorized. Unlock your phone, tap Allow USB debugging, and run sona-clock-android-push."
+            )
+    raise RuntimeError(
+        "No Android phone is connected over USB. Plug your phone in with USB debugging turned on and run sona-clock-android-push."
+    )
+
+
+def collect_sound_files(sounds_dir):
+    """Return sorted full paths of custom chime, alarm, and metadata files."""
+    if not os.path.isdir(sounds_dir):
+        return []
+    out = []
+    for name in sorted(os.listdir(sounds_dir)):
+        if name.startswith(".") or name == "import_settings.json":
+            continue
+        full = os.path.join(sounds_dir, name)
+        if not os.path.isfile(full):
+            continue
+        lower = name.lower()
+        is_audio = any(lower.startswith(p) for p in AUDIO_PREFIXES) and lower.endswith(AUDIO_EXTS)
+        is_meta = lower.endswith(".json")
+        if is_audio or is_meta:
+            out.append(full)
+    return out
+
+
+def build_import_settings(config_path):
+    """Build import_settings.json payload from Sona's ~/.config/sona/clock.json."""
+    try:
+        with open(config_path) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+    except (OSError, ValueError):
+        return {}
+    payload = {}
+    for key in ("chime", "style", "chime_sound"):
+        if key in data and isinstance(data[key], str) and data[key]:
+            payload[key] = data[key]
+    return payload
+
+
+def run_adb(adb_bin, serial, args):
+    """Execute an adb command targeting serial."""
+    cmd = [adb_bin]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(args)
+    return subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+
+def parse_args(argv=None):
+    """Parse CLI arguments for sona-clock-android-push."""
+    parser = argparse.ArgumentParser(
+        description="Install Talking Clock APK and push custom chimes/alarms to Android."
+    )
+    parser.add_argument("--apk", default=DEFAULT_APK,
+                        help="Path to signed TalkingClock.apk")
+    parser.add_argument("--sounds-dir", default=DEFAULT_SOUNDS_DIR,
+                        help="Directory containing custom chime/alarm files")
+    parser.add_argument("--config", default=DEFAULT_CONFIG,
+                        help="Path to Sona clock.json for settings sync")
+    parser.add_argument("--sync-settings", dest="sync_settings", action="store_true", default=True,
+                        help="Sync chime, style, and chime_sound from clock.json (default)")
+    parser.add_argument("--no-sync-settings", dest="sync_settings", action="store_false",
+                        help="Skip syncing clock.json settings")
+    parser.add_argument("--serial", default=None,
+                        help="Optional ADB device serial")
+    parser.add_argument("--progress-job", default=None,
+                        help="Optional progress job name for 10%% JSON checkpoints")
+    return parser.parse_args(argv)
+
+
+def push_to_android(args):
+    """Install TalkingClock.apk, push custom sounds, sync settings, and open app."""
+    tracker = ProgressTracker(args.progress_job)
+    adb_bin = shutil.which("adb")
+    if not adb_bin:
+        raise RuntimeError("adb is not available on PATH.")
+
+    tracker.update(10, "Checking connected Android devices")
+    dev_proc = subprocess.run([adb_bin, "devices"], check=True, capture_output=True, text=True)
+    serial = pick_device(parse_adb_devices(dev_proc.stdout), args.serial)
+    tracker.update(20, f"Found Android device {serial}")
+
+    if not os.path.isfile(args.apk):
+        raise FileNotFoundError(f"APK not found: {args.apk}")
+
+    run_adb(adb_bin, serial, ["install", "-r", args.apk])
+    tracker.update(40, "Installed Talking Clock APK on Android")
+
+    run_adb(adb_bin, serial, ["shell", "mkdir", "-p", ANDROID_SOUNDS_DIR])
+    tracker.update(50, "Prepared Talking Clock sounds folder on Android")
+
+    sound_files = collect_sound_files(args.sounds_dir)
+    total = len(sound_files)
+    if total == 0:
+        tracker.update(70, "No custom sound files found to push")
+    else:
+        for idx, path in enumerate(sound_files, start=1):
+            run_adb(adb_bin, serial, ["push", path, f"{ANDROID_SOUNDS_DIR}/{os.path.basename(path)}"])
+            pct = 60 if idx < total else 70
+            if idx == total or idx == max(1, total // 2):
+                tracker.update(pct, f"Pushed {idx} of {total} custom sound files")
+
+    if args.sync_settings:
+        payload = build_import_settings(args.config)
+        if payload:
+            with tempfile.TemporaryDirectory(prefix="sona-android-sync-") as tmp:
+                imp_path = os.path.join(tmp, "import_settings.json")
+                with open(imp_path, "w") as f:
+                    json.dump(payload, f, indent=2)
+                    f.write("\n")
+                run_adb(adb_bin, serial, ["push", imp_path, f"{ANDROID_SOUNDS_DIR}/import_settings.json"])
+            tracker.update(80, "Synced hourly chime settings to Android")
+        else:
+            tracker.update(80, "No clock settings found to sync")
+    else:
+        tracker.update(80, "Skipped settings sync")
+
+    run_adb(adb_bin, serial, ["shell", "am", "start", "-n", ANDROID_MAIN_ACTIVITY])
+    tracker.update(90, "Opened Talking Clock on Android to apply custom chimes")
+
+    tracker.update(100, "Finished pushing Talking Clock and custom chimes to Android")
+    return {"serial": serial, "pushed_files": [os.path.basename(p) for p in sound_files]}
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        push_to_android(args)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -16,9 +16,10 @@ pkgs.stdenv.mkDerivation {
   installPhase = ''
     install -Dm755 sona-clock $out/bin/sona-clock
     install -Dm755 sona-clock-chime $out/bin/sona-clock-chime
+    install -Dm755 sona-clock-android-push $out/bin/sona-clock-android-push
   '';
   postFixup = ''
-    for f in .sona-clock-wrapped .sona-clock-chime-wrapped; do
+    for f in .sona-clock-wrapped .sona-clock-chime-wrapped .sona-clock-android-push-wrapped; do
       [ -e $out/bin/$f ] && sed -i '1s|.*|#!${python}/bin/python3|' $out/bin/$f
     done
   '';

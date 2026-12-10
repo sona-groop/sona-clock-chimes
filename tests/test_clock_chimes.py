@@ -13,6 +13,7 @@ import wave
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SONA_CLOCK_PATH = os.path.join(REPO_DIR, "sona-clock")
 SONA_CHIME_CLI_PATH = os.path.join(REPO_DIR, "sona-clock-chime")
+SONA_ANDROID_PUSH_PATH = os.path.join(REPO_DIR, "sona-clock-android-push")
 
 
 def load_script_module(name, path):
@@ -216,6 +217,117 @@ class TestCustomClockChimes(unittest.TestCase):
         self.assertIn(("test_song", "Test Song"), clock.all_chime_sounds())
         self.assertIn(("test_song", "Test Song"), clock.all_alarm_choices())
         self.assertEqual(clock.struck_file("test_song", 0, 12), chime_path)
+
+
+class TestAndroidPushCLI(unittest.TestCase):
+    """Verify sona-clock-android-push parsing, settings sync, and ADB handling."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mod = load_script_module("sona_android_push_under_test", SONA_ANDROID_PUSH_PATH)
+
+    def test_parse_adb_devices_and_pick_device(self):
+        out = "List of devices attached\n61191JEA313170\tdevice usb:1-2\nemulator-5554\toffline\n"
+        devs = self.mod.parse_adb_devices(out)
+        self.assertEqual(devs, [("61191JEA313170", "device"), ("emulator-5554", "offline")])
+        self.assertEqual(self.mod.pick_device(devs), "61191JEA313170")
+        with self.assertRaises(RuntimeError):
+            self.mod.pick_device([])
+        with self.assertRaises(RuntimeError):
+            self.mod.pick_device([("abc", "unauthorized")])
+
+    def test_build_import_settings(self):
+        cfg_path = os.path.join(self.tmp.name, "clock.json")
+        with open(cfg_path, "w") as f:
+            json.dump({
+                "chime": "hour",
+                "style": "both",
+                "chime_sound": "pink_fluffy_unicorns",
+                "alarm_sound": "digital",
+                "hour24": True,
+            }, f)
+        self.assertEqual(
+            self.mod.build_import_settings(cfg_path),
+            {
+                "chime": "hour",
+                "style": "both",
+                "chime_sound": "pink_fluffy_unicorns",
+            },
+        )
+
+    def test_exit_code_2_when_no_device_connected(self):
+        fake_bin = os.path.join(self.tmp.name, "bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_adb = os.path.join(fake_bin, "adb")
+        with open(fake_adb, "w") as f:
+            f.write("#!/usr/bin/env bash\necho 'List of devices attached'\n")
+        os.chmod(fake_adb, 0o755)
+
+        env = dict(os.environ)
+        env["PATH"] = fake_bin + ":" + env.get("PATH", "")
+        proc = subprocess.run(
+            [SONA_ANDROID_PUSH_PATH],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("No Android phone is connected", proc.stderr)
+
+    def test_push_end_to_end_with_fake_adb(self):
+        fake_bin = os.path.join(self.tmp.name, "bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        log_path = os.path.join(self.tmp.name, "adb_calls.log")
+        fake_adb = os.path.join(fake_bin, "adb")
+        with open(fake_adb, "w") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                "if [ \"$1\" = \"devices\" ]; then\n"
+                "  printf 'List of devices attached\\nPIXEL10A\\tdevice\\n'\n"
+                "  exit 0\n"
+                "fi\n"
+                f"echo \"$*\" >> {log_path}\n"
+            )
+        os.chmod(fake_adb, 0o755)
+
+        apk_path = os.path.join(self.tmp.name, "TalkingClock.apk")
+        with open(apk_path, "wb") as f:
+            f.write(b"fake-apk")
+        sounds_dir = os.path.join(self.tmp.name, "sounds")
+        os.makedirs(sounds_dir, exist_ok=True)
+        with open(os.path.join(sounds_dir, "chime_pink_fluffy_unicorns.wav"), "wb") as f:
+            f.write(b"RIFF")
+        with open(os.path.join(sounds_dir, "pink_fluffy_unicorns.json"), "w") as f:
+            json.dump({"name": "Pink Fluffy Unicorns"}, f)
+        cfg_path = os.path.join(self.tmp.name, "clock.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"chime": "hour", "style": "both", "chime_sound": "pink_fluffy_unicorns"}, f)
+
+        env = dict(os.environ)
+        env["PATH"] = fake_bin + ":" + env.get("PATH", "")
+        env["XDG_STATE_HOME"] = os.path.join(self.tmp.name, "state")
+        proc = subprocess.run(
+            [
+                SONA_ANDROID_PUSH_PATH,
+                "--apk", apk_path,
+                "--sounds-dir", sounds_dir,
+                "--config", cfg_path,
+                "--progress-job", "push_test",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("100% - ", proc.stdout)
+        with open(log_path) as f:
+            calls = f.read()
+        self.assertIn(f"-s PIXEL10A install -r {apk_path}", calls)
+        self.assertIn("chime_pink_fluffy_unicorns.wav", calls)
+        self.assertIn("pink_fluffy_unicorns.json", calls)
+        self.assertIn("import_settings.json", calls)
+        self.assertIn("am start -n io.github.jhdrummer3.talkingclock/.MainActivity", calls)
 
 
 if __name__ == "__main__":
